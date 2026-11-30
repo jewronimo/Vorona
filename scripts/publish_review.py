@@ -224,14 +224,71 @@ def publish(path, host, root, rsync):
         print(f'Published: {final}', flush=True)
 
 
-def main():
-    if len(sys.argv) != 2:
-        raise ValueError('usage: publish_review.sh <acceptance-log-dir>')
-    current = Path(sys.argv[1]).expanduser().resolve(strict=True)
-    target = (CONFIG / 'review_target').read_text().strip()
+def publish_check():
+    config = Path.home() / '.ssh/config'
+    if not config.is_file() or not re.search(r'(?im)^\s*Host\s+[^#\n]*\bvorona-nas\b', config.read_text()):
+        raise RuntimeError('SSH alias missing: add vorona-nas to ~/.ssh/config')
+    target_file = CONFIG / 'review_target'
+    target = target_file.read_text().strip() if target_file.is_file() else ''
     host, sep, root = target.partition(':')
-    if not sep or not host or not root.startswith('/') or '\n' in target:
-        raise ValueError('review_target must be one line host:/absolute/path')
+    if not sep or host != 'vorona-nas' or not root.startswith('/') or '\n' in target:
+        raise RuntimeError('review_target missing or invalid: expected vorona-nas:/absolute/path')
+    result = subprocess.run(['ssh', '-o', 'BatchMode=yes', 'vorona-nas', 'true'], text=True, capture_output=True)
+    if result.returncode:
+        if 'Not allowed at this time' in result.stderr:
+            raise RuntimeError('Not allowed at this time: wait 30 s')
+        raise RuntimeError('NAS unreachable: check Tailscale on the Mac and NAS')
+    import uuid
+    checkdir = root.rstrip('/') + '/.publish-check'
+    probe = checkdir + '/' + uuid.uuid4().hex
+    result = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, f'mkdir -p {shlex.quote(checkdir)} && (set -C; : > {shlex.quote(probe)})'], text=True, capture_output=True)
+    if result.returncode:
+        if 'Not allowed at this time' in result.stderr:
+            raise RuntimeError('Not allowed at this time: wait 30 s')
+        raise RuntimeError('Destination not writable: check review_target permissions')
+    return host, root.rstrip('/')
+
+
+def publish_labeled(path, label, host, root, rsync):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}', label) or label.endswith('.'):
+        raise ValueError('Invalid review label')
+    readme = path / 'README.txt'
+    steps = sorted(path.glob('*.step'))
+    if not readme.is_file() or readme.is_symlink() or not steps or any(p.is_symlink() or not re.match(r'^\d', p.name) for p in steps):
+        raise ValueError('Owner review requires README.txt and numbered .step files')
+    q = shlex.quote
+    parent = root + '/' + dt.datetime.now().strftime('%Y/%b %-d')
+    final = parent + '/' + label
+    partial = final + '.partial'
+    ssh(host, f'mkdir -p {q(parent)} && test ! -e {q(final)} && mkdir {q(partial)}')
+    with tempfile.TemporaryDirectory(prefix='vorona-review-') as tmp:
+        stage = Path(tmp)
+        for source in [readme, *steps]:
+            shutil.copy2(source, stage / source.name)
+        shell = shlex.join(['ssh', *SSH_OPTIONS])
+        subprocess.run([rsync, '-s', '-a', '-e', shell, str(stage) + '/', f'{host}:{partial}/'], check=True)
+        for source in [readme, *steps]:
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            ssh(host, f'test "$(sha256sum {q(partial + "/" + source.name)} | cut -d " " -f 1)" = {q(digest)}')
+    ssh(host, f'test ! -e {q(final)} && mv {q(partial)} {q(final)}')
+    print(f'Published: {final}', flush=True)
+
+
+def main():
+    if sys.argv[1:] == ['--check']:
+        publish_check()
+        print('NAS publishing check passed')
+        return
+    if len(sys.argv) not in (2, 4) or (len(sys.argv) == 4 and sys.argv[2] != '--label'):
+        raise ValueError('usage: publish_review.sh <folder> [--label <label>]')
+    current = Path(sys.argv[1]).expanduser().resolve(strict=True)
+    host, root = publish_check()
+    if len(sys.argv) == 4:
+        rsync = shutil.which('rsync')
+        if not rsync:
+            raise RuntimeError('rsync not found')
+        publish_labeled(current, sys.argv[3], host, root, rsync)
+        return
     pending = QUEUE.read_text().splitlines() if QUEUE.exists() else []
     paths = list(dict.fromkeys([*pending, str(current)]))
     reach = ssh(host, 'true', check=False)

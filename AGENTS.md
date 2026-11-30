@@ -128,3 +128,7 @@ make dev          # maturin develop (builds the Rust extension into the Python e
 vstone run <config.toml>          # full run (after S7)
 vstone-core <input.json>          # Rust-only run, prints output JSON (after C1)
 ```
+
+## Publishing to the NAS
+
+The NAS is never mounted. Publish only with `scripts/publish_review.sh`: acceptance runs automatically, owner-review folders with `--label`. Use key-only SSH over Tailscale via the owner-managed `vorona-nas` alias in `~/.ssh/config`, with BatchMode; destination is in `~/.config/vorona/review_target`. Never ask the owner to mount the NAS; never use passwords, mounts, SMB, or scp alternatives.

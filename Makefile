@@ -43,3 +43,7 @@ dev-shell: dev-up
 acceptance: dev-up
 	@test -n "$(DEV_WORKDIR)"
 	bash scripts/acceptance_host.sh "$(DEV_CONTAINER)" "$(DEV_WORKDIR)"
+
+.PHONY: publish-check
+publish-check:
+	@./scripts/publish_review.sh --check
