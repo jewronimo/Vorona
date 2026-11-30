@@ -214,7 +214,7 @@ def publish(path, host, root, rsync):
                       f'printf %s {q((stage / "README.txt").read_text())} > {q(partial + "/README.txt")} && '
                       f'printf %s {q(manifest)} > {q(partial + "/details/SHA256SUMS")}')
         shell = shlex.join(['ssh', *SSH_OPTIONS])
-        subprocess.run([rsync, '-s', '-a', '--partial', '-e', shell, str(stage) + '/', f'{host}:{partial}/'], check=True)
+        subprocess.run([rsync, '-s', '-a', '--chmod=D755,F644', '--partial', '-e', shell, str(stage) + '/', f'{host}:{partial}/'], check=True)
         verify = ssh(host, f'cd {q(partial)} && sha256sum -c details/SHA256SUMS')
         print(verify.stdout, end='')
         relative = f'{when.year}/{day}/{Path(final).name}'
@@ -266,7 +266,7 @@ def publish_labeled(path, label, host, root, rsync):
         for source in [readme, *steps]:
             shutil.copy2(source, stage / source.name)
         shell = shlex.join(['ssh', *SSH_OPTIONS])
-        subprocess.run([rsync, '-s', '-a', '-e', shell, str(stage) + '/', f'{host}:{partial}/'], check=True)
+        subprocess.run([rsync, '-s', '-a', '--chmod=D755,F644', '-e', shell, str(stage) + '/', f'{host}:{partial}/'], check=True)
         for source in [readme, *steps]:
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
             ssh(host, f'test "$(sha256sum {q(partial + "/" + source.name)} | cut -d " " -f 1)" = {q(digest)}')
