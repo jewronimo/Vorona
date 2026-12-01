@@ -45,6 +45,21 @@ fn unit(a: V) -> Result<V, String> {
         Ok(mul(a, 1. / l))
     }
 }
+// A trial may approach a joint pole but must not jump through infinity onto
+// another inverse-map branch. All determinants use unit plane normals.
+fn same_joint_branch(current: &[f64], trial: &[f64]) -> bool {
+    current.len() == trial.len()
+        && current
+            .iter()
+            .zip(trial)
+            .all(|(&a, &b)| b.abs() >= 1e-8 && a * b > 0.)
+}
+#[test]
+fn layer_joint_branch_rejects_pole_crossing() {
+    assert!(same_joint_branch(&[0.2, -0.3], &[0.1, -0.1]));
+    assert!(!same_joint_branch(&[0.2], &[-0.2]));
+    assert!(!same_joint_branch(&[0.2], &[1e-12]));
+}
 fn basis(n: V) -> (V, V) {
     let a = unit(cross(
         if n[1].abs() < 0.9 {
@@ -110,6 +125,35 @@ pub fn corner(a: &Plane, b: &Plane, target: V, slide: f64) -> Result<V, String> 
         ),
         mul(w, slide / det.sqrt()),
     ))
+}
+/// Exact intersection of two polygon planes and horizontal Y=level, in inches.
+/// Rejects parallel/ill-conditioned constraints instead of silently sliding.
+pub fn layer_corner(a: &Plane, b: &Plane, level: f64) -> Result<V, String> {
+    let m = Matrix3::from_rows(&[
+        Vector3::from(a.n).transpose(),
+        Vector3::from(b.n).transpose(),
+        Vector3::new(0., 1., 0.).transpose(),
+    ]);
+    if m.determinant().abs() < 1e-12 {
+        return Err("singular layer intersection".into());
+    }
+    m.lu()
+        .solve(&Vector3::new(a.d, b.d, level))
+        .map(|q| q.into())
+        .ok_or("singular layer intersection".into())
+}
+#[test]
+fn layer_intersection_is_exact_and_rejects_singular() {
+    let a = Plane {
+        n: [1., 0., 0.],
+        d: 2.,
+    };
+    let b = Plane {
+        n: [0., 0., 1.],
+        d: 3.,
+    };
+    assert_eq!(layer_corner(&a, &b, 4.).unwrap(), [2., 4., 3.]);
+    assert!(layer_corner(&a, &a, 4.).is_err());
 }
 /// Per-row A06 §8.9 gate. Transition/boundary/random rows make no symmetry claim.
 /// Distances and size errors are inches; absent measurements are not passes.
@@ -179,6 +223,8 @@ pub struct Attempt {
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Solution {
+    #[serde(skip)]
+    joint_branches: Vec<f64>,
     pub planes: Vec<Plane>,
     pub symmetry_rows: Vec<RowGate>,
     pub corners: Vec<V>,
@@ -219,6 +265,11 @@ struct Problem<'a, S> {
     corner_reps: Vec<(usize, f64)>,
     reflected_corners: Vec<Option<(usize, f64)>>,
     slide_scale: Vec<f64>,
+    layer_levels: Option<Vec<Option<f64>>>,
+    explicit_layers: bool,
+    layer_weight: f64,
+    restoring: bool,
+    back_node_reference: Option<Vec<V>>,
 }
 impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
     fn new(s: &'a S, t: &'a Rectified, p: &'a Params) -> Result<Self, String> {
@@ -433,6 +484,11 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
             corner_reps,
             reflected_corners,
             slide_scale,
+            layer_levels: None,
+            explicit_layers: false,
+            layer_weight: 1.,
+            restoring: false,
+            back_node_reference: None,
         })
     }
     fn geometry(&self, x: &[f64]) -> Result<Geometry, String> {
@@ -468,7 +524,9 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
         for (k, e) in self.t.corners.iter().enumerate() {
             let [i, j] = directed(self.t, e.seeds);
             let (rep, angle) = self.corner_reps[k];
-            let point = if rep != k {
+            let point = if let Some(level) = self.layer_levels.as_ref().and_then(|ls| ls[k]) {
+                layer_corner(&planes[i], &planes[j], level)?
+            } else if rep != k {
                 self.s.rotate_point(corners[rep], angle)?
             } else if let Some((reference, reflection_angle)) = self.reflected_corners[k] {
                 // Construct the reflected orbit exactly: the signed intersection
@@ -500,6 +558,15 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 return Err("nonfinite corner".into());
             }
             corners.push(point);
+        }
+        if let Some(reference) = &self.back_node_reference {
+            if corners
+                .iter()
+                .zip(reference)
+                .any(|(&a, &b)| norm(sub(a, b)) > 0.02 + 1e-12)
+            {
+                return Err("back-node front movement exceeds .02 inch".into());
+            }
         }
         Ok((planes, corners))
     }
@@ -575,6 +642,38 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
         }
         Ok(rows)
     }
+    // Each nonhorizontal joint is fixed by its mid-corner mean normal.
+    // At a ring corner all such joints must share a horizontal line.
+    fn ring_fans(&self) -> Vec<Vec<(usize, usize)>> {
+        let mut fans = vec![Vec::new(); self.t.corners.len()];
+        if self.explicit_layers {
+            return fans;
+        }
+        if let Some(levels) = &self.layer_levels {
+            let mut edges = BTreeSet::new();
+            for ids in self
+                .t
+                .polygons
+                .iter()
+                .cloned()
+                .chain(self.t.triangles.iter().map(|x| x.to_vec()))
+            {
+                for k in 0..ids.len() {
+                    let a = ids[k];
+                    let b = ids[(k + 1) % ids.len()];
+                    edges.insert((a.min(b), a.max(b)));
+                }
+            }
+            for (a, b) in edges {
+                match (levels[a], levels[b]) {
+                    (Some(_), None) => fans[a].push((a, b)),
+                    (None, Some(_)) => fans[b].push((b, a)),
+                    _ => (),
+                }
+            }
+        }
+        fans
+    }
     fn sparsity(&self) -> Vec<Vec<usize>> {
         let n = self.t.polygons.len();
         let mut polygons = self.t.polygons.clone();
@@ -622,6 +721,11 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 let mut deps = normal_deps[i].clone();
                 for &k in ids {
                     deps.extend(&corner_deps[k]);
+                    if self.layer_levels.is_some() && !self.explicit_layers {
+                        for &q in &self.t.corners[k].pieces {
+                            deps.extend(&normal_deps[q]);
+                        }
+                    }
                 }
                 for k in 0..ids.len() {
                     let a = ids[k];
@@ -690,6 +794,30 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
             let deps: BTreeSet<usize> = corner_deps[k].union(&corner_deps[r]).copied().collect();
             for _ in 0..3 {
                 support.push(deps.iter().copied().collect());
+            }
+        }
+        for fan in self.ring_fans() {
+            let mut deps = BTreeSet::new();
+            for &(ring, mid) in &fan {
+                deps.extend(&corner_deps[ring]);
+                deps.extend(&corner_deps[mid]);
+                for &piece in &self.t.corners[mid].pieces {
+                    deps.extend(&normal_deps[piece]);
+                }
+            }
+            for _ in 1..fan.len() {
+                support.push(deps.iter().copied().collect());
+            }
+        }
+        if self.back_node_reference.is_some() {
+            for c in &self.t.corners {
+                let mut deps = BTreeSet::new();
+                for &i in &c.pieces {
+                    deps.extend(&normal_deps[i]);
+                }
+                for _ in &c.pieces {
+                    support.push(deps.iter().copied().collect());
+                }
             }
         }
         support
@@ -763,6 +891,9 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 }
             },
         ));
+        if self.restoring {
+            residual.fill(0.);
+        }
         let mut barrier = |i: usize, name: &str, v: f64, enabled: bool| {
             if enabled {
                 if !v.is_finite() {
@@ -785,8 +916,18 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 "flatness" => 0.0000001,
                 _ => 0.,
             };
+            let margin = if self.restoring { 0. } else { margin };
             let v = if enabled { (v + margin).max(0.) } else { 0. };
-            residual.push(10. * v);
+            // Layer concurrence must not buy collapsed/undersized stones by
+            // overwhelming native manufacturing barriers at its final weight.
+            // This changes objective conditioning only; gates below are exact.
+            residual.push(if self.restoring {
+                v
+            } else if self.layer_levels.is_some() && !self.explicit_layers {
+                100000. * v
+            } else {
+                10. * v
+            });
             if physical
                 > if name.starts_with("corner_band_") {
                     0.
@@ -797,6 +938,7 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 violations.push((i, name.into()));
             }
         };
+        let mut joint_branches = Vec::new();
         let mut inner = Vec::new();
         let mut squares = Vec::new();
         for (i, ids) in polygons.iter().enumerate() {
@@ -814,19 +956,58 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 let d = ids[(k + 1) % ids.len()];
                 let owners = &edge_owners[&[c.min(d), c.max(d)]];
                 let neighbor = owners.iter().copied().find(|&j| j != i);
-                let bend =
-                    neighbor.map_or(0., |j| dot(normal, normals[j]).clamp(-1., 1.).acos() / 2.);
+                let m =
+                    if self.layer_levels.is_some() && !self.explicit_layers && neighbor.is_some() {
+                        let is_mid = |k: usize| {
+                            let [a, b] = self.t.corners[k].seeds;
+                            self.t.delaunay.tiles[a].row == self.t.delaunay.tiles[b].row
+                        };
+                        if !is_mid(c) && !is_mid(d) && (corners[c][1] - corners[d][1]).abs() < 1e-8
+                        {
+                            [0., 1., 0.]
+                        } else {
+                            let mid = if is_mid(c) {
+                                c
+                            } else if is_mid(d) {
+                                d
+                            } else {
+                                return Err("nonlayer edge without mid corner".into());
+                            };
+                            let direction = unit(
+                                self.t.corners[mid]
+                                    .pieces
+                                    .iter()
+                                    .fold([0.; 3], |sum, &q| add(sum, normals[q])),
+                            )?;
+                            unit(cross(sub(corners[d], corners[c]), direction))?
+                        }
+                    } else {
+                        let bend = neighbor
+                            .map_or(0., |j| dot(normal, normals[j]).clamp(-1., 1.).acos() / 2.);
+                        if bend.to_degrees() < 1. {
+                            unit(cross(sub(corners[d], corners[c]), normal))?
+                        } else {
+                            unit(sub(normal, normals[neighbor.unwrap()]))?
+                        }
+                    };
+                let bevel = if self.layer_levels.is_some() && !self.explicit_layers {
+                    dot(m, normal).abs().clamp(0., 1.).asin().to_degrees()
+                } else {
+                    neighbor.map_or(0., |j| {
+                        dot(normal, normals[j]).clamp(-1., 1.).acos().to_degrees() / 2.
+                    })
+                };
                 barrier(
                     i,
                     "bevel_cap_deg",
-                    bend.to_degrees() - self.p.bevel_cap_deg,
+                    bevel
+                        - if self.layer_levels.is_some() && !self.explicit_layers {
+                            30.
+                        } else {
+                            self.p.bevel_cap_deg
+                        },
                     whole[i],
                 );
-                let m = if bend.to_degrees() < 1. {
-                    unit(cross(sub(corners[d], corners[c]), normal))?
-                } else {
-                    unit(sub(normal, normals[neighbor.unwrap()]))?
-                };
                 joints.push(m);
             }
             let mut back = Vec::new();
@@ -836,6 +1017,13 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 let matrix = Matrix3::from_row_slice(&[
                     normal[0], normal[1], normal[2], u[0], u[1], u[2], v[0], v[1], v[2],
                 ]);
+                let determinant = matrix.determinant();
+                if self.layer_levels.is_some() && !self.explicit_layers {
+                    if !determinant.is_finite() || determinant.abs() < 1e-8 {
+                        return Err("ill-conditioned layer inner joint".into());
+                    }
+                    joint_branches.push(determinant);
+                }
                 let disp = matrix
                     .lu()
                     .solve(&Vector3::new(-self.p.thickness, 0., 0.))
@@ -909,6 +1097,11 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                     heights,
                     self.p.thickness,
                     self.p.min_corner_angle_deg,
+                    if self.layer_levels.is_some() && !self.explicit_layers {
+                        1.5
+                    } else {
+                        0.
+                    },
                 )?
             } else {
                 0.
@@ -1038,6 +1231,63 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
             let expected = self.s.rotate_point(corners[reference], angle)?;
             residual.extend(sub(corners[k], expected).map(|v| v * 10.));
         }
+        for (ring, fan) in self.ring_fans().iter().enumerate() {
+            let mut side_normals = Vec::new();
+            for &(a, mid) in fan {
+                let direction = unit(
+                    self.t.corners[mid]
+                        .pieces
+                        .iter()
+                        .fold([0.; 3], |sum, &q| add(sum, normals[q])),
+                )?;
+                side_normals.push(unit(cross(sub(corners[mid], corners[a]), direction))?);
+            }
+            for q in 1..side_normals.len() {
+                let defect = if self.s.inside_rims(corners[ring]) {
+                    {
+                        let a = side_normals[0];
+                        let b = side_normals[q];
+                        (a[2] * b[0] - a[0] * b[2])
+                            / ((a[0] * a[0] + a[2] * a[2]) * (b[0] * b[0] + b[2] * b[2]))
+                                .sqrt()
+                                .max(1e-12)
+                    }
+                } else {
+                    0.
+                };
+                residual.push(self.layer_weight * defect);
+                if defect.abs() > 1e-7 {
+                    violations.push((ring, "layer_ring_concurrency".into()));
+                }
+            }
+        }
+        if self.back_node_reference.is_some() {
+            for (k, c) in self.t.corners.iter().enumerate() {
+                let o = Vector3::from(corners[k]);
+                let mut a = Matrix3::zeros();
+                let mut b = Vector3::zeros();
+                for &i in &c.pieces {
+                    let n = Vector3::from(normals[i]);
+                    a += n * n.transpose();
+                    b -= n * self.p.thickness;
+                }
+                let delta = a
+                    .svd(true, true)
+                    .solve(&b, 1e-12)
+                    .map_err(|_| "back-node LS")?;
+                for &i in &c.pieces {
+                    let defect = if self.s.inside_rims(o.into()) {
+                        Vector3::from(normals[i]).dot(&delta) + self.p.thickness
+                    } else {
+                        0.
+                    };
+                    residual.push(defect * 1000.);
+                    if defect.abs() > 1e-6 {
+                        violations.push((k, "back_node_offset_concurrency".into()));
+                    }
+                }
+            }
+        }
         let mut distances: Vec<_> = corners
             .iter()
             .zip(&corner_distances)
@@ -1060,6 +1310,7 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
         Ok((
             residual,
             Solution {
+                joint_branches,
                 planes,
                 symmetry_rows,
                 corners,
@@ -1121,6 +1372,7 @@ fn clipped_inner_deficit(
     heights: [f64; 2],
     thickness: f64,
     min_angle: f64,
+    min_partial_square: f64,
 ) -> Result<f64, String> {
     use crate::{
         pieces::Side,
@@ -1172,7 +1424,10 @@ fn clipped_inner_deficit(
             .ok_or("singular clipped inner corner")?;
         inner.push([x[0], x[1], x[2]]);
     }
-    let mut deficit: f64 = 0.;
+    // Clip with a tiny threshold above to retain differentiable geometry even
+    // for a rejected sliver. C5's real 1.5-inch partial footprint stays a hard
+    // gate; a constant Sliver residual would have zero restoring derivative.
+    let mut deficit = (min_partial_square - crate::rims::enclosing_square(&outer)).max(0.);
     // C5 checks minimum angles on level-cut partials too. Include the
     // identical clipped polygon, not the uncut supporting face.
     for k in 0..outer.len() {
@@ -1297,13 +1552,116 @@ fn solve_initialized<S: PeriodicSymmetry>(
     starts: usize,
     steps: usize,
     pilot_start: Option<usize>,
+    report: impl FnMut(&Attempt),
+) -> Result<Solution, Failure> {
+    solve_initialized_mode(s, t, p, starts, steps, pilot_start, false, None, report)
+}
+
+/// Layer-constrained C4 research solve; levels are inches on the physical Y axis.
+/// Retains all existing configured gates and reports failed best geometry.
+pub fn solve_layers<S: PeriodicSymmetry>(
+    s: &S,
+    t: &Rectified,
+    p: &Params,
+    report: impl FnMut(&Attempt),
+) -> Result<Solution, Failure> {
+    solve_initialized_mode(s, t, p, 5, 150, None, true, None, report)
+}
+
+/// Research back-node correction using the EXISTING symmetric representative solve.
+/// Front corners may move at most .02 inch from the supplied baseline; failures
+/// retain their diagnostics. All existing C4 gates remain active.
+pub fn solve_back_nodes<S: PeriodicSymmetry>(
+    s: &S,
+    t: &Rectified,
+    p: &Params,
+    reference: Vec<[f64; 3]>,
+    reference_planes: Vec<Plane>,
+    report: impl FnMut(&Attempt),
+) -> Result<Solution, Failure> {
+    solve_initialized_mode(
+        s,
+        t,
+        p,
+        5,
+        150,
+        None,
+        true,
+        Some((reference, reference_planes)),
+        report,
+    )
+}
+
+/// Native C4 budget with explicit horizontal ring corners; distances are inches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_layers_budget_reporting<S: PeriodicSymmetry>(
+    s: &S,
+    t: &Rectified,
+    p: &Params,
+    starts: usize,
+    steps: usize,
+    pilot_start: Option<usize>,
+    report: impl FnMut(&Attempt),
+) -> Result<Solution, Failure> {
+    solve_initialized_mode(s, t, p, starts, steps, pilot_start, true, None, report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_initialized_mode<S: PeriodicSymmetry>(
+    s: &S,
+    t: &Rectified,
+    p: &Params,
+    starts: usize,
+    steps: usize,
+    pilot_start: Option<usize>,
+    layers: bool,
+    back_node_reference: Option<(Vec<V>, Vec<Plane>)>,
     mut report: impl FnMut(&Attempt),
 ) -> Result<Solution, Failure> {
-    let problem = Problem::new(s, t, p).map_err(|message| Failure {
+    let mut problem = Problem::new(s, t, p).map_err(|message| Failure {
         message,
         best: None,
         attempts: vec![],
     })?;
+    let reference_planes = back_node_reference.as_ref().map(|r| r.1.clone());
+    problem.back_node_reference = back_node_reference.map(|r| r.0);
+    if layers {
+        problem.layer_levels = Some(
+            t.corners
+                .iter()
+                .map(|e| {
+                    let [i, j] = e.seeds;
+                    if t.delaunay.tiles[i].row == t.delaunay.tiles[j].row {
+                        None
+                    } else {
+                        // Undepressed surface seed rows, after phase selection. Offset
+                        // depth on a cone must not shift the horizontal ring heights.
+                        let a = s.frame([t.delaunay.tiles[i].u, t.delaunay.tiles[i].v]).0;
+                        let b = s.frame([t.delaunay.tiles[j].u, t.delaunay.tiles[j].v]).0;
+                        Some((a[1] + b[1]) / 2.)
+                    }
+                })
+                .collect(),
+        );
+    }
+    if layers {
+        // Eliminate ring slides entirely; shared same-row slide groups remain.
+        let n = t.delaunay.tiles.len();
+        for (k, level) in problem.layer_levels.as_ref().unwrap().iter().enumerate() {
+            if level.is_some() {
+                problem.map[2 * n + k] = problem.map[0];
+            }
+        }
+        let mut compact = BTreeMap::new();
+        for index in &mut problem.map {
+            let next = compact.len();
+            *index = *compact.entry(*index).or_insert(next);
+        }
+        problem.nv = compact.len();
+    }
+    // Explicit construction changes only ring positions, not the native objective.
+    problem.explicit_layers = layers;
+    let layers = false;
     let support = problem.sparsity();
     let colors = color_columns(problem.nv, &support);
     let mut attempts = Vec::new();
@@ -1330,6 +1688,45 @@ fn solve_initialized<S: PeriodicSymmetry>(
                 }
             })
             .collect();
+        if let (Some(refs), Some(ps)) = (&problem.back_node_reference, &reference_planes) {
+            let n = ps.len();
+            for i in 0..n {
+                if problem.plane_reps[i] != i {
+                    continue;
+                }
+                let denom = dot(ps[i].n, problem.normals[i]);
+                x[problem.map[2 * i]] = dot(ps[i].n, problem.axes[i].0) / denom;
+                x[problem.map[2 * i + 1]] = dot(ps[i].n, problem.axes[i].1) / denom;
+            }
+            for (k, c) in t.corners.iter().enumerate() {
+                if problem
+                    .layer_levels
+                    .as_ref()
+                    .is_some_and(|ls| ls[k].is_some())
+                    || problem.corner_reps[k].0 != k
+                {
+                    continue;
+                }
+                let [i, j] = directed(t, c.seeds);
+                let origin =
+                    corner(&ps[i], &ps[j], problem.targets[k], 0.).map_err(|message| Failure {
+                        message,
+                        best: None,
+                        attempts: vec![],
+                    })?;
+                let w = unit(cross(ps[i].n, ps[j].n)).map_err(|message| Failure {
+                    message,
+                    best: None,
+                    attempts: vec![],
+                })?;
+                let scale = if problem.reflected_corners[k].is_some() {
+                    1.
+                } else {
+                    problem.slide_scale[k]
+                };
+                x[problem.map[2 * n + k]] = dot(sub(refs[k], origin), w) / scale;
+            }
+        }
         let mut local: Option<LocalBest> = None;
         let mut damping = 0.01;
         // Rejected LM trials change damping, not x or its Jacobian (as in
@@ -1338,6 +1735,27 @@ fn solve_initialized<S: PeriodicSymmetry>(
         let mut error = None;
         let mut first_feasible = None;
         for iteration in 0..=steps {
+            if layers && iteration % 100 == 0 && iteration < steps {
+                first_feasible = None;
+                problem.restoring = iteration >= 100;
+                problem.layer_weight = if problem.restoring {
+                    1.
+                } else {
+                    match iteration {
+                        0 => 0.,
+                        100 => 1.,
+                        200 => 10.,
+                        300 => 100.,
+                        400 => 1000.,
+                        _ => 100000.,
+                    }
+                };
+                // Continuation stages have different objectives: never retain
+                // a lower-weight stage as the selected final candidate.
+                local = None;
+                cached_columns = None;
+                damping = 0.01;
+            }
             let (r, geometry, violated) = match problem.evaluate(&x) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1345,9 +1763,15 @@ fn solve_initialized<S: PeriodicSymmetry>(
                     break;
                 }
             };
+            let current_branches = geometry.joint_branches.clone();
             let cost = objective(&r);
             if local.as_ref().is_none_or(|v| {
-                violated.len() < v.2.len() || (violated.len() == v.2.len() && cost < v.0)
+                if layers {
+                    (violated.is_empty() && !v.2.is_empty())
+                        || (violated.is_empty() == v.2.is_empty() && cost < v.0)
+                } else {
+                    violated.len() < v.2.len() || (violated.len() == v.2.len() && cost < v.0)
+                }
             }) {
                 local = Some((cost, geometry, violated.clone(), iteration));
             }
@@ -1356,7 +1780,10 @@ fn solve_initialized<S: PeriodicSymmetry>(
             }
             // Spend at most three existing-cap iterations settling the fit
             // after feasibility, retaining the best feasible geometry.
-            if iteration == steps || first_feasible.is_some_and(|first| iteration >= first + 3) {
+            if iteration == steps
+                || ((!layers || iteration >= 500)
+                    && first_feasible.is_some_and(|first| iteration >= first + 3))
+            {
                 break;
             }
             // Structural graph coloring: one geometry evaluation per COLOR,
@@ -1424,7 +1851,7 @@ fn solve_initialized<S: PeriodicSymmetry>(
             let mut rr = gradient.clone();
             let mut direction = rr.clone();
             let mut rr2 = objective(&rr);
-            for _ in 0..80 {
+            for _ in 0..if layers { 800 } else { 80 } {
                 if rr2 < 1e-16 {
                     break;
                 }
@@ -1454,11 +1881,21 @@ fn solve_initialized<S: PeriodicSymmetry>(
                     *v *= 0.25 / max;
                 }
             }
-            let trial: Vec<_> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
-            if problem
-                .evaluate(&trial)
-                .is_ok_and(|(r, _, _)| objective(&r) < cost)
-            {
+            // Feasibility restoration uses fraction-to-boundary backtracking:
+            // a pole-crossing full step must not discard a useful tangent direction.
+            let mut accepted = None;
+            for backtrack in 0..if layers { 16 } else { 1 } {
+                let fraction = 0.5_f64.powi(backtrack);
+                let trial: Vec<_> = x.iter().zip(&step).map(|(a, b)| a + fraction * b).collect();
+                if problem.evaluate(&trial).is_ok_and(|(r, g, _)| {
+                    (!layers || same_joint_branch(&current_branches, &g.joint_branches))
+                        && objective(&r) < cost
+                }) {
+                    accepted = Some(trial);
+                    break;
+                }
+            }
+            if let Some(trial) = accepted {
                 x = trial;
                 damping = (damping * 0.5).max(1e-8);
             } else {
@@ -1478,10 +1915,13 @@ fn solve_initialized<S: PeriodicSymmetry>(
                 limit_deficits: geometry.limit_deficits.clone(),
                 error,
             });
-            if best
-                .as_ref()
-                .is_none_or(|(v, c, _)| count < *v || (count == *v && cost < *c))
-            {
+            if best.as_ref().is_none_or(|(v, c, _)| {
+                if layers {
+                    (count == 0 && *v != 0) || ((count == 0) == (*v == 0) && cost < *c)
+                } else {
+                    count < *v || (count == *v && cost < *c)
+                }
+            }) {
                 let mut geometry = geometry;
                 geometry.best_attempt = attempt;
                 best = Some((count, cost, geometry));
@@ -1621,6 +2061,137 @@ mod geometry_tests {
         let t = rectified::build(&s, &i.params).unwrap();
         (s, i.params, t)
     }
+    #[test]
+    fn back_node_rows_sparse_support_and_front_movement_cap() {
+        let (s, p, t) = setup();
+        let mut problem = Problem::new(&s, &t, &p).unwrap();
+        let x: Vec<_> = (0..problem.nv)
+            .map(|k| 0.01 * (k as f64 + 1.).sin())
+            .collect();
+        problem.back_node_reference = Some(problem.geometry(&x).unwrap().1);
+        let support = problem.sparsity();
+        let (r, _, _) = problem.evaluate(&x).unwrap();
+        assert_eq!(support.len(), r.len());
+        for k in 0..problem.nv {
+            let mut y = x.clone();
+            y[k] += 1e-6;
+            let (rr, _, _) = problem.evaluate(&y).unwrap();
+            for row in 0..r.len() {
+                if (rr[row] - r[row]).abs() > 1e-8 {
+                    assert!(support[row].contains(&k), "row={row} variable={k}");
+                }
+            }
+        }
+        problem.back_node_reference.as_mut().unwrap()[0][0] += 0.03;
+        assert!(problem.geometry(&x).unwrap_err().contains("movement"));
+    }
+
+    #[test]
+    fn layer_ring_rows_have_complete_sparse_support() {
+        let (s, p, t) = setup();
+        let mut problem = Problem::new(&s, &t, &p).unwrap();
+        problem.layer_levels = Some(
+            t.corners
+                .iter()
+                .map(|e| {
+                    let [i, j] = e.seeds;
+                    (t.delaunay.tiles[i].row != t.delaunay.tiles[j].row).then(|| {
+                        (s.frame([t.delaunay.tiles[i].u, t.delaunay.tiles[i].v]).0[1]
+                            + s.frame([t.delaunay.tiles[j].u, t.delaunay.tiles[j].v]).0[1])
+                            / 2.
+                    })
+                })
+                .collect(),
+        );
+        let x: Vec<_> = (0..problem.nv)
+            .map(|k| 0.03 * (k as f64 + 1.).sin())
+            .collect();
+        let support = problem.sparsity();
+        let (r, _, _) = problem.evaluate(&x).unwrap();
+        assert_eq!(support.len(), r.len());
+        let rows: usize = problem
+            .ring_fans()
+            .iter()
+            .map(|f| f.len().saturating_sub(1))
+            .sum();
+        assert!(rows > 0);
+        for k in 0..problem.nv {
+            let mut y = x.clone();
+            y[k] += 1e-6;
+            let (rr, _, _) = problem.evaluate(&y).unwrap();
+            for row in 0..r.len() {
+                if (rr[row] - r[row]).abs() > 1e-10 {
+                    assert!(support[row].contains(&k), "row={row} variable={k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_ring_has_no_added_rows_and_retains_mid_slide() {
+        let (s, p, t) = setup();
+        let mut problem = Problem::new(&s, &t, &p).unwrap();
+        let native_rows = problem.sparsity().len();
+        problem.explicit_layers = true;
+        problem.layer_levels = Some(
+            t.corners
+                .iter()
+                .map(|e| {
+                    let [i, j] = e.seeds;
+                    (t.delaunay.tiles[i].row != t.delaunay.tiles[j].row).then(|| {
+                        let a = s.frame([t.delaunay.tiles[i].u, t.delaunay.tiles[i].v]).0;
+                        let b = s.frame([t.delaunay.tiles[j].u, t.delaunay.tiles[j].v]).0;
+                        (a[1] + b[1]) / 2.
+                    })
+                })
+                .collect(),
+        );
+        assert!(problem.ring_fans().iter().all(Vec::is_empty));
+        assert_eq!(problem.sparsity().len(), native_rows);
+        let x = vec![0.; problem.nv];
+        let (planes, corners) = problem.geometry(&x).unwrap();
+        for (k, level) in problem.layer_levels.as_ref().unwrap().iter().enumerate() {
+            if let Some(level) = level {
+                assert!((corners[k][1] - level).abs() < 1e-10);
+                for i in t.corners[k].seeds {
+                    assert!((dot(planes[i].n, corners[k]) - planes[i].d).abs() < 1e-10);
+                }
+            }
+        }
+        assert_eq!(problem.evaluate(&x).unwrap().0.len(), native_rows);
+    }
+
+    #[test]
+    fn restoration_preserves_gates_and_drops_only_preferences() {
+        let (s, p, t) = setup();
+        let mut problem = Problem::new(&s, &t, &p).unwrap();
+        problem.layer_levels = Some(
+            t.corners
+                .iter()
+                .map(|e| {
+                    let [i, j] = e.seeds;
+                    (t.delaunay.tiles[i].row != t.delaunay.tiles[j].row).then(|| {
+                        let a = s.frame([t.delaunay.tiles[i].u, t.delaunay.tiles[i].v]).0;
+                        let b = s.frame([t.delaunay.tiles[j].u, t.delaunay.tiles[j].v]).0;
+                        (a[1] + b[1]) / 2.
+                    })
+                })
+                .collect(),
+        );
+        let x: Vec<_> = (0..problem.nv).map(|k| 0.001 * (k as f64).sin()).collect();
+        let (_, before, gates) = problem.evaluate(&x).unwrap();
+        problem.restoring = true;
+        let (r, after, restored_gates) = problem.evaluate(&x).unwrap();
+        assert_eq!(gates, restored_gates);
+        assert_eq!(before.limit_deficits, after.limit_deficits);
+        assert_eq!(before.corners, after.corners);
+        assert!(r[..3 * t.corners.len() + problem.nv]
+            .iter()
+            .all(|v| *v == 0.));
+        assert_eq!(r.len(), problem.sparsity().len());
+        assert!(r.iter().any(|v| v.abs() > 1e-8));
+    }
+
     #[test]
     fn exact_flatness_four_valence_and_row_rotation() {
         let (s, p, t) = setup();
@@ -1905,11 +2476,43 @@ mod clipped_offset_tests {
             unit([-4., 2., 0.]).unwrap(),
         ];
         let measure = |angle| {
-            clipped_inner_deficit([0., 0., 1.], outer.clone(), &joints, [0., 4.], 0.1, angle)
-                .unwrap()
+            clipped_inner_deficit(
+                [0., 0., 1.],
+                outer.clone(),
+                &joints,
+                [0., 4.],
+                0.1,
+                angle,
+                0.,
+            )
+            .unwrap()
         };
         assert_eq!(measure(30.), 0.);
         assert!(measure(60.) > 0.);
+    }
+    #[test]
+    fn level_cut_sliver_has_continuous_native_footprint_deficit() {
+        let joints = vec![[0., -1., 0.], [1., 0., 0.], [0., 1., 0.], [-1., 0., 0.]];
+        let measure = |width| {
+            clipped_inner_deficit(
+                [0., 0., 1.],
+                vec![
+                    [0., -1., 0.],
+                    [width, -1., 0.],
+                    [width, 1., 0.],
+                    [0., 1., 0.],
+                ],
+                &joints,
+                [0., 4.],
+                0.1,
+                30.,
+                1.5,
+            )
+            .unwrap()
+        };
+        assert!((measure(1.) - 0.5).abs() < 1e-9);
+        assert!(measure(1.01) < measure(1.));
+        assert_eq!(measure(2.), 0.);
     }
     #[test]
     fn level_cut_detects_collapse_hidden_by_valid_whole_offset() {
@@ -1943,12 +2546,13 @@ mod clipped_offset_tests {
         .is_ok());
         // An uncut face uses the existing non-applicable sentinel (-1).
         assert!(
-            clipped_inner_deficit([0., 0., 1.], outer.clone(), &joints, [-2., 4.], 1., 30.)
+            clipped_inner_deficit([0., 0., 1.], outer.clone(), &joints, [-2., 4.], 1., 30., 0.)
                 .unwrap()
                 <= 0.
         );
         assert!(
-            clipped_inner_deficit([0., 0., 1.], outer, &joints, [1., 4.], 1., 30.).unwrap() > 0.
+            clipped_inner_deficit([0., 0., 1.], outer, &joints, [1., 4.], 1., 30., 0.).unwrap()
+                > 0.
         );
     }
 }

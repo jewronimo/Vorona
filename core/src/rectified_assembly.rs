@@ -41,6 +41,10 @@ pub struct Assembly {
     pub per_piece_back_gap: Vec<(String, [f64; 3])>,
     pub violations: Vec<(String, String, f64)>,
     pub solid_errors: Vec<String>,
+    pub corner_joints: Option<crate::corner_joints::SolveReport>,
+    /// Approved layer-plane audits; inside corner spread is report-only.
+    pub layer_audit: Option<crate::corner_joints::Audit>,
+    pub own_front_void_audit: Option<serde_json::Value>,
     pub c6_pending: bool,
 }
 fn stats(mut x: Vec<f64>) -> [f64; 3] {
@@ -80,6 +84,103 @@ pub fn solve_assembly(surface: &Surface, p: &Params) -> Result<Assembly, String>
 
 /// Same fixed-rim phase search with per-phase solver-start diagnostics.
 pub fn solve_assembly_reporting(
+    surface: &Surface,
+    p: &Params,
+    report: impl FnMut(f64, &crate::rectified_planes::Attempt),
+) -> Result<Assembly, String> {
+    let mut a = solve_explicit_layers_reporting(surface, p, report)?;
+    let audit = crate::corner_joints::audit_layers(&a.pieces, a.rim_heights);
+    let void = crate::corner_joints::sample_corner_voids(&a.pieces, a.rim_heights, p.thickness);
+    if !audit.intersections.is_empty()
+        || audit.closure_failures != 0
+        || audit.side_line_failures != 0
+        || !audit.invalid_convex_solids.is_empty()
+        || !audit.bevel_violations.is_empty()
+    {
+        a.solid_errors.push(format!(
+            "layer-plane audit failed: SAT={}, closure={}, side-line={}, convex={}, bevels={}",
+            audit.max_sat_penetration,
+            audit.closure_failures,
+            audit.side_line_failures,
+            audit.invalid_convex_solids.len(),
+            audit.bevel_violations.len()
+        ));
+    }
+    if void["passed"] != true {
+        a.solid_errors
+            .push("layer-plane own-front-face void audit failed".into());
+    }
+    a.layer_audit = Some(audit);
+    a.own_front_void_audit = Some(void);
+    Ok(a)
+}
+
+/// Rejected concurrent-corner research route, explicitly opt-in by API name.
+/// Never called by the production selector; lengths are inches.
+pub fn solve_concurrent_experimental_reporting(
+    surface: &Surface,
+    p: &Params,
+    report: impl FnMut(f64, &crate::rectified_planes::Attempt),
+) -> Result<Assembly, String> {
+    let mut a = solve_outer_reporting(surface, p, report)?;
+    let joints = crate::corner_joints::solve(&mut a.pieces, p.thickness, a.rim_heights);
+    if !joints.accepted {
+        a.solid_errors
+            .extend(joints.errors.iter().map(|e| format!("A08: {e}")));
+    }
+    // The configured limit may be stricter than A08's unconditional 60-degree cap.
+    for piece in &a.pieces {
+        for edge in &piece.edges {
+            if edge.bevel_deg > p.bevel_cap_deg.min(60.) + 1e-9 {
+                a.solid_errors.push(format!("A08: {} bevel cap", piece.id));
+            }
+        }
+    }
+    // Back-gap distances are informational along-line separation, but retain the
+    // independent configured back-gap limit and measure the corrected solids.
+    a.violations.retain(|v| v.1 != "max_back_gap");
+    let mut gaps = Vec::new();
+    a.per_piece_back_gap.clear();
+    for piece in &a.pieces {
+        let mut local = Vec::new();
+        for edge in &piece.edges {
+            let Some(other) = a
+                .pieces
+                .iter()
+                .find(|q| Some(&q.id) == edge.neighbor.as_ref())
+            else {
+                continue;
+            };
+            let opposite = other.edges.iter().find(|e| {
+                e.neighbor.as_ref() == Some(&piece.id)
+                    && (v(other.outer[e.to]) - v(piece.outer[edge.from])).norm() < 1e-7
+                    && (v(other.outer[e.from]) - v(piece.outer[edge.to])).norm() < 1e-7
+            });
+            if let Some(e) = opposite {
+                let gap = (v(piece.inner[edge.from]) - v(other.inner[e.to]))
+                    .norm()
+                    .max((v(piece.inner[edge.to]) - v(other.inner[e.from])).norm());
+                local.push(gap);
+                if piece.id < other.id {
+                    gaps.push(gap);
+                }
+                if !piece.partial && gap > p.max_back_gap + 1e-7 {
+                    a.violations.push((
+                        piece.id.clone(),
+                        "max_back_gap".into(),
+                        gap - p.max_back_gap,
+                    ));
+                }
+            }
+        }
+        a.per_piece_back_gap.push((piece.id.clone(), stats(local)));
+    }
+    a.back_gap = stats(gaps);
+    a.corner_joints = Some(joints);
+    Ok(a)
+}
+
+fn solve_outer_reporting(
     surface: &Surface,
     p: &Params,
     mut report: impl FnMut(f64, &crate::rectified_planes::Attempt),
@@ -175,12 +276,116 @@ pub fn solve_assembly_reporting(
     )
 }
 
+/// Native phase search with explicit ring corners and prescribed joints, in inches.
+pub fn solve_explicit_layers_reporting(
+    surface: &Surface,
+    p: &Params,
+    mut report: impl FnMut(f64, &crate::rectified_planes::Attempt),
+) -> Result<Assembly, String> {
+    let mut best = None;
+    let mut failures = Vec::new();
+    // A bounded sixty-step zero-start pilot ranks phases by actual
+    // clipped-solid defects plus C4 defects. This avoids exhausting five full
+    // starts in each poor rim placement before considering a usable phase.
+    // Pilot geometry is never accepted unless all original C4/C5 gates pass.
+    let mut phases = Vec::new();
+    // First probe the existing perturbed start that resolves the cone basin
+    // in 2–3 iterations; then allow the zero-tilt vase start up to 60 steps.
+    for (pilot_start, steps) in [(Some(2), 8), (None, 60)] {
+        if pilot_start.is_some() && (p.depth == 0. || p.randomness > 0.) {
+            continue;
+        }
+        for step in 0..16 {
+            let phase = step as f64 / 16.;
+            let t = crate::rectified::build_with_phase(surface, p, phase)?;
+            let pilot = crate::rectified_planes::solve_layers_budget_reporting(
+                surface,
+                &t,
+                p,
+                1,
+                steps,
+                pilot_start,
+                |attempt| report(phase, attempt),
+            );
+            let (geometry, c4_errors) = match &pilot {
+                Ok(g) => (Some(g), 0),
+                Err(e) => (
+                    e.best.as_deref(),
+                    e.attempts
+                        .iter()
+                        .map(|a| a.violations.len())
+                        .min()
+                        .unwrap_or(usize::MAX / 4),
+                ),
+            };
+            let mut score = (usize::MAX / 2, f64::MAX);
+            if let Some(g) = geometry {
+                if let Ok(mut candidate) =
+                    assemble_at_mode(&t, g, surface, p, surface.y_range(), true)
+                {
+                    candidate.pattern_phase = phase;
+                    let placement = placement_score(&candidate);
+                    score = (placement.0.saturating_add(c4_errors), placement.1);
+                    if pilot.is_ok() {
+                        if best.as_ref().is_none_or(|a| placement < placement_score(a)) {
+                            best = Some(candidate);
+                        }
+                        if placement == (0, 0.) {
+                            return apply_smooth_twin_mode(surface, p, best.unwrap(), true);
+                        }
+                    }
+                }
+            }
+            if pilot_start.is_none() {
+                phases.push((phase, score));
+            }
+        }
+    }
+    phases.sort_by(|a, b| {
+        a.1 .0
+            .cmp(&b.1 .0)
+            .then(a.1 .1.total_cmp(&b.1 .1))
+            .then(a.0.total_cmp(&b.0))
+    });
+    for (phase, _) in phases {
+        let t = crate::rectified::build_with_phase(surface, p, phase)?;
+        let g = match crate::rectified_planes::solve_layers(surface, &t, p, |attempt| {
+            report(phase, attempt)
+        }) {
+            Ok(g) => g,
+            Err(e) => {
+                failures.push(format!("phase {phase}: {e:?}"));
+                continue;
+            }
+        };
+        let mut candidate = assemble_at_mode(&t, &g, surface, p, surface.y_range(), true)?;
+        candidate.pattern_phase = phase;
+        let score = placement_score(&candidate);
+        if best.as_ref().is_none_or(|a| score < placement_score(a)) {
+            best = Some(candidate);
+        }
+        if score == (0, 0.) {
+            break;
+        }
+    }
+    apply_smooth_twin_mode(
+        surface,
+        p,
+        best.ok_or_else(|| format!("A06 phase search failed: {}", failures.join("; ")))?,
+        true,
+    )
+}
+
 /// Validate relief against one independently solved smooth twin at the selected
 /// phase; distances/margins are inches. Never searches another twin phase.
-fn apply_smooth_twin(
+fn apply_smooth_twin(surface: &Surface, p: &Params, relief: Assembly) -> Result<Assembly, String> {
+    apply_smooth_twin_mode(surface, p, relief, false)
+}
+fn apply_smooth_twin_mode(
     surface: &Surface,
     p: &Params,
     mut relief: Assembly,
+    layers: bool,
 ) -> Result<Assembly, String> {
     if p.depth == 0. {
         return Ok(relief);
@@ -189,7 +394,14 @@ fn apply_smooth_twin(
     smooth_params.depth = 0.;
     let started = std::time::Instant::now();
     let t = crate::rectified::build_with_phase(surface, &smooth_params, relief.pattern_phase)?;
-    let g = match crate::rectified_planes::solve(surface, &t, &smooth_params) {
+    let solved = if layers {
+        crate::rectified_planes::solve_layers(surface, &t, &smooth_params, |a| {
+            eprintln!("{}", serde_json::to_string(a).unwrap())
+        })
+    } else {
+        crate::rectified_planes::solve(surface, &t, &smooth_params)
+    };
+    let g = match solved {
         Ok(g) => g,
         Err(e) => {
             eprintln!(
@@ -202,8 +414,16 @@ fn apply_smooth_twin(
             return Ok(relief);
         }
     };
-    let smooth = assemble(&t, &g, surface, &smooth_params)?;
+    let smooth = if layers {
+        assemble_at_mode(&t, &g, surface, &smooth_params, surface.y_range(), true)?
+    } else {
+        assemble(&t, &g, surface, &smooth_params)?
+    };
     let seconds = started.elapsed().as_secs_f64();
+    if layers {
+        let audit = crate::corner_joints::audit_layers(&smooth.pieces, smooth.rim_heights);
+        eprintln!("{}", serde_json::json!({"layer_smooth_twin_audit":audit}));
+    }
     if placement_score(&smooth).0 != 0 {
         relief
             .solid_errors
@@ -251,6 +471,29 @@ fn assemble_at(
     p: &Params,
     heights: [f64; 2],
 ) -> Result<Assembly, String> {
+    assemble_at_mode(t, g, surface, p, heights, false)
+}
+/// Assemble owner layer joints in inches; retains clipping and all native gates.
+/// Fails explicitly on a singular prescribed joint; never falls back to bisectors.
+pub fn assemble_layers(
+    t: &Rectified,
+    g: &Solution,
+    surface: &Surface,
+    p: &Params,
+    phase: f64,
+) -> Result<Assembly, String> {
+    let mut a = assemble_at_mode(t, g, surface, p, surface.y_range(), true)?;
+    a.pattern_phase = phase;
+    apply_smooth_twin_mode(surface, p, a, true)
+}
+fn assemble_at_mode(
+    t: &Rectified,
+    g: &Solution,
+    surface: &Surface,
+    p: &Params,
+    heights: [f64; 2],
+    layers: bool,
+) -> Result<Assembly, String> {
     let n = t.polygons.len();
     let mut faces = g.planes.clone();
     for ids in &g.polygons[n..] {
@@ -283,8 +526,48 @@ fn assemble_at(
                 .find(|&j| j != i);
             let side = match neighbor {
                 Some(j) => {
-                    pieces::triangle_joint(&faces[i], &faces[j], g.corners[a], g.corners[b], j)
-                        .map_err(|e| format!("{} joint {e:?}", id(i)))?
+                    if layers {
+                        let ea = &t.corners[a];
+                        let eb = &t.corners[b];
+                        let is_mid = |e: &crate::rectified::Corner| {
+                            t.delaunay.tiles[e.seeds[0]].row == t.delaunay.tiles[e.seeds[1]].row
+                        };
+                        let normal = if !is_mid(ea)
+                            && !is_mid(eb)
+                            && (g.corners[a][1] - g.corners[b][1]).abs() < 1e-8
+                        {
+                            Vector3::new(0., 1., 0.)
+                        } else {
+                            let mid = if is_mid(ea) {
+                                ea
+                            } else if is_mid(eb) {
+                                eb
+                            } else {
+                                return Err("nonlayer edge without mid-layer corner".into());
+                            };
+                            let direction = mid
+                                .pieces
+                                .iter()
+                                .fold(Vector3::zeros(), |sum, &q| sum + v(faces[q].n))
+                                .normalize();
+                            let cross = (v(g.corners[b]) - v(g.corners[a])).cross(&direction);
+                            if cross.norm() < 1e-12 {
+                                return Err("singular mean-normal joint".into());
+                            }
+                            cross.normalize()
+                        };
+                        Side {
+                            plane: Plane {
+                                n: normal.into(),
+                                d: normal.dot(&v(g.corners[a])),
+                            },
+                            kind: "joint",
+                            neighbor: Some(j),
+                        }
+                    } else {
+                        pieces::triangle_joint(&faces[i], &faces[j], g.corners[a], g.corners[b], j)
+                            .map_err(|e| format!("{} joint {e:?}", id(i)))?
+                    }
                 }
                 None => {
                     let normal = (v(g.corners[b]) - v(g.corners[a]))
@@ -604,6 +887,9 @@ fn assemble_at(
         per_piece_back_gap: per_piece,
         violations,
         solid_errors: errors,
+        corner_joints: None,
+        layer_audit: None,
+        own_front_void_audit: None,
         c6_pending: true,
     })
 }

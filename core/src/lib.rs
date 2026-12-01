@@ -1,6 +1,7 @@
 //! Deterministic stone geometry core. All lengths are inches.
 pub mod assembly;
 pub mod closure;
+pub mod corner_joints;
 pub mod depth;
 pub mod feasibility;
 pub mod flat;

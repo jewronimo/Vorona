@@ -119,6 +119,38 @@ fn main() {
             .map(|p| p.bounding_square)
             .fold(0_f64, f64::max)
     });
+    // Comparison uses the preserved pre-layer native evidence, never a rerun of
+    // a rejected joint solver. Missing/mismatched baselines are explicit.
+    let layer_metrics = assembly.as_ref().ok().map(|a| {
+        let stats = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            if values.is_empty() { serde_json::Value::Null } else {
+                serde_json::json!({"max":values.last(),"median":values[values.len()/2],"count":values.len()})
+            }
+        };
+        let profile = args.get(5).and_then(|p| std::path::Path::new(p).file_stem()).and_then(|p| p.to_str()).unwrap_or("cylinder");
+        let profile = if profile == "flare-profile" { "flare" } else { profile };
+        let row = args.get(7).map(String::as_str).unwrap_or("constant");
+        let mode = if input.params.randomness > 0. { "random" } else if input.params.depth == 0. { "smooth" } else if input.params.depth == 0.25 { "symmetric" } else { "doubled" };
+        let root = std::env::var("VSTONE_LAYER_BASELINE_DIR").unwrap_or_else(|_| "runs/logs/corner-joints/a06-refinement-final".into());
+        let path = format!("{root}/a06-{profile}-{row}-{mode}-s{}.json", input.params.seed);
+        let mut movement = Vec::new();
+        let mut baseline_error = None;
+        let baseline = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())).and_then(|j| serde_json::from_value::<Vec<vstone_core::model::Piece>>(j["assembly"]["Ok"]["pieces"].clone()).map_err(|e| e.to_string()));
+        match baseline {
+            Ok(base) => {
+                for p in &a.pieces {
+                    if let Some(b) = base.iter().find(|b| b.id == p.id && b.outer.len() == p.outer.len()) {
+                        for (x,y) in p.outer.iter().zip(&b.outer) {
+                            movement.push((nalgebra::Vector3::from(*x)-nalgebra::Vector3::from(*y)).norm());
+                        }
+                    } else { baseline_error = Some(format!("missing/mismatched piece {}",p.id)); }
+                }
+            },
+            Err(e) => baseline_error = Some(e),
+        }
+        serde_json::json!({"method":"layer planes / own-front-face", "bevel_deg":stats(a.pieces.iter().flat_map(|p| p.edges.iter().map(|e| e.bevel_deg)).collect()),"inside_jog_in":stats(a.layer_audit.iter().flat_map(|a| a.corner_spreads.iter().map(|c| c.1)).collect()),"front_corner_movement_in":stats(movement),"movement_baseline":path,"movement_baseline_error":baseline_error})
+    });
     let accepted = determinism != Some(false)
         && assembly.as_ref().is_ok_and(|a| {
             a.closure.is_ok()
@@ -130,7 +162,7 @@ fn main() {
         });
     println!(
         "{}",
-        serde_json::json!({"shortest_joint_edge":joint_edges.0,"largest_joint_edge":joint_edges.1,"shortest_saw_cut_edge":saw_cut_edges.0,"largest_saw_cut_edge":saw_cut_edges.1,"largest_piece_width":largest_piece_width,"blank_usable":input.params.blank_usable,"actual_shortest_side":actual_shortest_side,"actual_edge_shortfall":actual_edge_shortfall,"actual_largest_side":actual_largest_side,"seconds":first_seconds,"including_repeat_seconds":start.elapsed().as_secs_f64(),"determinism":determinism,"params":input.params,"rows":topology.rows,"symmetry_policy":symmetry_policy,"assembly":assembly,"accepted":accepted,"C6":"HOLD: validation/numbering/nesting, not manufacturing certified"})
+        serde_json::json!({"layer_metrics":layer_metrics,"shortest_joint_edge":joint_edges.0,"largest_joint_edge":joint_edges.1,"shortest_saw_cut_edge":saw_cut_edges.0,"largest_saw_cut_edge":saw_cut_edges.1,"largest_piece_width":largest_piece_width,"blank_usable":input.params.blank_usable,"actual_shortest_side":actual_shortest_side,"actual_edge_shortfall":actual_edge_shortfall,"actual_largest_side":actual_largest_side,"seconds":first_seconds,"including_repeat_seconds":start.elapsed().as_secs_f64(),"determinism":determinism,"params":input.params,"rows":topology.rows,"symmetry_policy":symmetry_policy,"assembly":assembly,"accepted":accepted,"C6":"HOLD: validation/numbering/nesting, not manufacturing certified"})
     );
     if !accepted {
         std::process::exit(1);
