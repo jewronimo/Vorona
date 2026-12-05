@@ -321,7 +321,7 @@ pub fn solve_explicit_layers_reporting(
             let mut score = (usize::MAX / 2, f64::MAX);
             if let Some(g) = geometry {
                 if let Ok(mut candidate) =
-                    assemble_at_mode(&t, g, surface, p, surface.y_range(), true)
+                    assemble_at_mode(&t, g, surface, p, surface.y_range(), true, None)
                 {
                     candidate.pattern_phase = phase;
                     let placement = placement_score(&candidate);
@@ -358,7 +358,7 @@ pub fn solve_explicit_layers_reporting(
                 continue;
             }
         };
-        let mut candidate = assemble_at_mode(&t, &g, surface, p, surface.y_range(), true)?;
+        let mut candidate = assemble_at_mode(&t, &g, surface, p, surface.y_range(), true, None)?;
         candidate.pattern_phase = phase;
         let score = placement_score(&candidate);
         if best.as_ref().is_none_or(|a| score < placement_score(a)) {
@@ -415,7 +415,15 @@ fn apply_smooth_twin_mode(
         }
     };
     let smooth = if layers {
-        assemble_at_mode(&t, &g, surface, &smooth_params, surface.y_range(), true)?
+        assemble_at_mode(
+            &t,
+            &g,
+            surface,
+            &smooth_params,
+            surface.y_range(),
+            true,
+            None,
+        )?
     } else {
         assemble(&t, &g, surface, &smooth_params)?
     };
@@ -471,7 +479,7 @@ fn assemble_at(
     p: &Params,
     heights: [f64; 2],
 ) -> Result<Assembly, String> {
-    assemble_at_mode(t, g, surface, p, heights, false)
+    assemble_at_mode(t, g, surface, p, heights, false, None)
 }
 /// Assemble owner layer joints in inches; retains clipping and all native gates.
 /// Fails explicitly on a singular prescribed joint; never falls back to bisectors.
@@ -482,9 +490,22 @@ pub fn assemble_layers(
     p: &Params,
     phase: f64,
 ) -> Result<Assembly, String> {
-    let mut a = assemble_at_mode(t, g, surface, p, surface.y_range(), true)?;
+    let mut a = assemble_at_mode(t, g, surface, p, surface.y_range(), true, None)?;
     a.pattern_phase = phase;
     apply_smooth_twin_mode(surface, p, a, true)
+}
+/// Research-only pair-plane assembly, inches; retains native clipping and solids.
+/// Returns an error on invalid side construction, clipping or collapsed offsets.
+pub fn assemble_pair_balance(
+    t: &Rectified,
+    g: &Solution,
+    surface: &Surface,
+    p: &Params,
+    plan: &crate::joint_balance_pair::PairPlan,
+) -> Result<Assembly, String> {
+    let (sides, _) = plan.evaluate(&g.corners, &g.planes)?;
+    let map = plan.edges.iter().copied().zip(sides).collect();
+    assemble_at_mode(t, g, surface, p, surface.y_range(), false, Some(&map))
 }
 fn assemble_at_mode(
     t: &Rectified,
@@ -493,6 +514,7 @@ fn assemble_at_mode(
     p: &Params,
     heights: [f64; 2],
     layers: bool,
+    pair_sides: Option<&BTreeMap<[usize; 2], Plane>>,
 ) -> Result<Assembly, String> {
     let n = t.polygons.len();
     let mut faces = g.planes.clone();
@@ -526,7 +548,13 @@ fn assemble_at_mode(
                 .find(|&j| j != i);
             let side = match neighbor {
                 Some(j) => {
-                    if layers {
+                    if let Some(plane) = pair_sides.and_then(|m| m.get(&[a.min(b), a.max(b)])) {
+                        Side {
+                            plane: plane.clone(),
+                            kind: "joint",
+                            neighbor: Some(j),
+                        }
+                    } else if layers {
                         let ea = &t.corners[a];
                         let eb = &t.corners[b];
                         let is_mid = |e: &crate::rectified::Corner| {

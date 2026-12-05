@@ -270,6 +270,7 @@ struct Problem<'a, S> {
     layer_weight: f64,
     restoring: bool,
     back_node_reference: Option<Vec<V>>,
+    pair_plan: Option<crate::joint_balance_pair::PairPlan>,
 }
 impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
     fn new(s: &'a S, t: &'a Rectified, p: &'a Params) -> Result<Self, String> {
@@ -489,6 +490,7 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
             layer_weight: 1.,
             restoring: false,
             back_node_reference: None,
+            pair_plan: None,
         })
     }
     fn geometry(&self, x: &[f64]) -> Result<Geometry, String> {
@@ -566,6 +568,15 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 .any(|(&a, &b)| norm(sub(a, b)) > 0.02 + 1e-12)
             {
                 return Err("back-node front movement exceeds .02 inch".into());
+            }
+        }
+        if let Some(plan) = &self.pair_plan {
+            if corners
+                .iter()
+                .zip(&plan.reference)
+                .any(|(&a, &b)| norm(sub(a, b)) > 0.3 + 1e-12)
+            {
+                return Err("pair-plane front movement exceeds .3 inch".into());
             }
         }
         Ok((planes, corners))
@@ -818,6 +829,11 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 for _ in &c.pieces {
                     support.push(deps.iter().copied().collect());
                 }
+            }
+        }
+        if let Some(plan) = &self.pair_plan {
+            for _ in 0..2 * plan.joints.len() {
+                support.push((0..self.nv).collect());
             }
         }
         support
@@ -1288,6 +1304,12 @@ impl<'a, S: PeriodicSymmetry> Problem<'a, S> {
                 }
             }
         }
+        if let Some(plan) = &self.pair_plan {
+            let (_, balance) = plan.evaluate(&corners, &planes)?;
+            for r in balance {
+                residual.push(10. * r);
+            }
+        }
         let mut distances: Vec<_> = corners
             .iter()
             .zip(&corner_distances)
@@ -1554,7 +1576,18 @@ fn solve_initialized<S: PeriodicSymmetry>(
     pilot_start: Option<usize>,
     report: impl FnMut(&Attempt),
 ) -> Result<Solution, Failure> {
-    solve_initialized_mode(s, t, p, starts, steps, pilot_start, false, None, report)
+    solve_initialized_mode(
+        s,
+        t,
+        p,
+        starts,
+        steps,
+        pilot_start,
+        false,
+        None,
+        None,
+        report,
+    )
 }
 
 /// Layer-constrained C4 research solve; levels are inches on the physical Y axis.
@@ -1565,7 +1598,7 @@ pub fn solve_layers<S: PeriodicSymmetry>(
     p: &Params,
     report: impl FnMut(&Attempt),
 ) -> Result<Solution, Failure> {
-    solve_initialized_mode(s, t, p, 5, 150, None, true, None, report)
+    solve_initialized_mode(s, t, p, 5, 150, None, true, None, None, report)
 }
 
 /// Research back-node correction using the EXISTING symmetric representative solve.
@@ -1588,6 +1621,7 @@ pub fn solve_back_nodes<S: PeriodicSymmetry>(
         None,
         true,
         Some((reference, reference_planes)),
+        None,
         report,
     )
 }
@@ -1603,7 +1637,18 @@ pub(crate) fn solve_layers_budget_reporting<S: PeriodicSymmetry>(
     pilot_start: Option<usize>,
     report: impl FnMut(&Attempt),
 ) -> Result<Solution, Failure> {
-    solve_initialized_mode(s, t, p, starts, steps, pilot_start, true, None, report)
+    solve_initialized_mode(
+        s,
+        t,
+        p,
+        starts,
+        steps,
+        pilot_start,
+        true,
+        None,
+        None,
+        report,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1616,6 +1661,7 @@ fn solve_initialized_mode<S: PeriodicSymmetry>(
     pilot_start: Option<usize>,
     layers: bool,
     back_node_reference: Option<(Vec<V>, Vec<Plane>)>,
+    pair_plan: Option<crate::joint_balance_pair::PairPlan>,
     mut report: impl FnMut(&Attempt),
 ) -> Result<Solution, Failure> {
     let mut problem = Problem::new(s, t, p).map_err(|message| Failure {
@@ -1623,7 +1669,16 @@ fn solve_initialized_mode<S: PeriodicSymmetry>(
         best: None,
         attempts: vec![],
     })?;
-    let reference_planes = back_node_reference.as_ref().map(|r| r.1.clone());
+    problem.pair_plan = pair_plan;
+    let reference_planes = back_node_reference
+        .as_ref()
+        .map(|r| r.1.clone())
+        .or_else(|| {
+            problem
+                .pair_plan
+                .as_ref()
+                .map(|p| p.reference_planes.clone())
+        });
     problem.back_node_reference = back_node_reference.map(|r| r.0);
     if layers {
         problem.layer_levels = Some(
@@ -1688,7 +1743,13 @@ fn solve_initialized_mode<S: PeriodicSymmetry>(
                 }
             })
             .collect();
-        if let (Some(refs), Some(ps)) = (&problem.back_node_reference, &reference_planes) {
+        if let (Some(refs), Some(ps)) = (
+            problem
+                .back_node_reference
+                .as_ref()
+                .or_else(|| problem.pair_plan.as_ref().map(|p| &p.reference)),
+            reference_planes.as_ref(),
+        ) {
             let n = ps.len();
             for i in 0..n {
                 if problem.plane_reps[i] != i {
@@ -2555,4 +2616,16 @@ mod clipped_offset_tests {
                 > 0.
         );
     }
+}
+
+/// Research-only joint-balance solve with .3-inch front-motion cap. Uses existing
+/// C4 unknowns, native gates and deterministic iteration budget; no production routing.
+pub fn solve_pair_balance<S: PeriodicSymmetry>(
+    s: &S,
+    t: &Rectified,
+    p: &Params,
+    plan: crate::joint_balance_pair::PairPlan,
+    report: impl FnMut(&Attempt),
+) -> Result<Solution, Failure> {
+    solve_initialized_mode(s, t, p, 5, 150, None, false, None, Some(plan), report)
 }
